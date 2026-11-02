@@ -4,8 +4,10 @@ import { NextResponse, type NextRequest } from "next/server";
 /**
  * Rotas acessíveis sem sessão autenticada.
  * Qualquer rota fora desta lista exige usuário logado.
+ * "/auth" cobre /auth/callback (volta do login Google) e /auth/confirm
+ * (link de confirmação de cadastro) — ambos acontecem antes de haver sessão.
  */
-const PUBLIC_PATHS = ["/login"];
+const PUBLIC_PATHS = ["/login", "/auth"];
 
 /**
  * Renova a sessão do Supabase (refresh do token quando necessário) e aplica o
