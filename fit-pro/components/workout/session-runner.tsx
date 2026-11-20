@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, useTransition, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { Check, CheckCircle2, ChevronDown, ChevronUp, ArrowUp, Volume2, VolumeX, Circle, CloudOff, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -29,6 +29,7 @@ import {
 import { startRest, pauseRest, resumeRest, adjustRest, skipRest } from "@/lib/actions/session-rest";
 import { finishWorkoutSession } from "@/lib/actions/session";
 import { AbandonSessionButton } from "@/components/workout/abandon-session-button";
+import { parseDecimalInput, parseIntegerInput, formatDecimalInput, formatKg } from "@/lib/workout/parse-number";
 
 export type SessionExerciseForRunner = {
   id: string;
@@ -72,6 +73,27 @@ type SetValues = {
   durationSeconds: number | null;
   distanceMeters: number | null;
 };
+
+/** Valores do formulário (camelCase) → colunas de `session_sets` (snake_case) pro estado local. */
+function toSetColumns(values: SetValues) {
+  return {
+    weight_kg: values.weightKg,
+    reps: values.reps,
+    duration_seconds: values.durationSeconds,
+    distance_meters: values.distanceMeters,
+  };
+}
+
+/** Copia a carga do exercício pra todas as séries concluídas dele (estado local). */
+function withExerciseLoad(list: SessionSetForRunner[], exerciseId: string, weightKg: number | null) {
+  if (weightKg === null) return list;
+  return list.map((s) =>
+    s.session_exercise_id === exerciseId && s.status === "completed" ? { ...s, weight_kg: weightKg } : s
+  );
+}
+
+/** Valores de série sem carga — a carga vem do campo do exercício. */
+type SetFieldValues = Omit<SetValues, "weightKg">;
 
 // Um único AudioContext reaproveitado entre descansos — criado (ou
 // retomado) sempre dentro de um gesto real do usuário ("Concluir série"),
@@ -165,7 +187,74 @@ export function SessionRunner({
   // Fase 0, seção 11 (resiliência offline): se a chamada ao servidor falhar
   // por falta de rede, a mutação é enfileirada e sincronizada sozinha
   // quando a conexão voltar — ver lib/offline/use-session-sync.ts.
-  const { queueLength, isSyncing, isOnline, safeCompleteSet, safeUncompleteSet } = useSessionSync();
+  const { queueLength, isSyncing, isOnline, safeCompleteSet, safeUncompleteSet, safeSetExerciseLoad } = useSessionSync();
+
+  // Carga por exercício: um único campo de carga por exercício (no card),
+  // usado em todas as séries. Começa com a carga já registrada nesta sessão
+  // (retomada) ou, se ainda não houver, com a última carga real do
+  // exercício trazida por `start_workout_session` (`general_load_kg`).
+  const [loadInputs, setLoadInputs] = useState<Map<string, string>>(
+    () =>
+      new Map(
+        exercises.map((ex) => {
+          const doneWithWeight = sets
+            .filter((s) => s.session_exercise_id === ex.id && s.status === "completed" && s.weight_kg != null)
+            .sort((a, b) => b.set_number - a.set_number)[0];
+          return [ex.id, formatDecimalInput(doneWithWeight?.weight_kg ?? ex.general_load_kg)];
+        })
+      )
+  );
+  const [loadErrors, setLoadErrors] = useState<Map<string, string>>(new Map());
+
+  function setLoadError(exerciseId: string, message: string | null) {
+    setLoadErrors((prev) => {
+      const next = new Map(prev);
+      if (message) next.set(exerciseId, message);
+      else next.delete(exerciseId);
+      return next;
+    });
+  }
+
+  /** Carga atual do campo do exercício: `null` se vazio/não se aplica, `NaN` se inválida. */
+  function resolveExerciseLoad(exercise: SessionExerciseForRunner): number | null {
+    if (!metricUsesLoad(exercise.metric_type)) return null;
+    return parseDecimalInput(loadInputs.get(exercise.id) ?? "");
+  }
+
+  function handleLoadChange(exerciseId: string, value: string) {
+    setLoadInputs((prev) => new Map(prev).set(exerciseId, value));
+    setLoadError(exerciseId, null);
+  }
+
+  /**
+   * Ao sair do campo de carga: se já existem séries concluídas com outra
+   * carga, atualiza todas (e a carga do exercício no banco). Sem séries
+   * concluídas ainda, não precisa salvar nada agora — a carga vai junto com
+   * a primeira série concluída.
+   */
+  async function handleLoadCommit(exercise: SessionExerciseForRunner) {
+    const value = resolveExerciseLoad(exercise);
+    if (value === null) return;
+    if (Number.isNaN(value)) {
+      setLoadError(exercise.id, "Carga inválida — use só números (ex.: 12,5).");
+      return;
+    }
+    setLoadInputs((prev) => new Map(prev).set(exercise.id, formatDecimalInput(value)));
+
+    const affected = setsState.filter(
+      (s) => s.session_exercise_id === exercise.id && s.status === "completed" && s.weight_kg !== value
+    );
+    if (affected.length === 0) return;
+
+    const previousById = new Map(affected.map((s) => [s.id, s]));
+    setSetsState((prev) => withExerciseLoad(prev, exercise.id, value));
+
+    const result = await safeSetExerciseLoad({ sessionId, sessionExerciseId: exercise.id, weightKg: value });
+    if (result && "error" in result) {
+      setSetsState((prev) => prev.map((s) => previousById.get(s.id) ?? s));
+      setLoadError(exercise.id, result.error);
+    }
+  }
 
   const [restTimers, setRestTimers] = useState<Map<string, RestTimerState>>(() => {
     const map = new Map<string, RestTimerState>();
@@ -264,7 +353,16 @@ export function SessionRunner({
     // não deve reabrir a modal de novo a cada correção.
     const wasIncomplete = setsState.some((s) => s.status === "pending");
 
-    const nextSets = setsState.map((s) => (s.id === setId ? { ...s, status: "completed" as const, ...values } : s));
+    const nextSets = withExerciseLoad(
+      setsState.map((s) =>
+        s.id === setId ? { ...s, status: "completed" as const, ...toSetColumns(values) } : s
+      ),
+      exerciseId,
+      values.weightKg
+    );
+    const previousExerciseSets = new Map(
+      setsState.filter((s) => s.session_exercise_id === exerciseId).map((s) => [s.id, s])
+    );
     setSetsState(nextSets);
     setSavingIds((prev) => new Set(prev).add(setId));
     setErrors((prev) => {
@@ -287,7 +385,7 @@ export function SessionRunner({
     });
 
     if (result && "error" in result) {
-      setSetsState((prev) => prev.map((s) => (s.id === setId ? previous : s)));
+      setSetsState((prev) => prev.map((s) => previousExerciseSets.get(s.id) ?? s));
       setErrors((prev) => new Map(prev).set(setId, result.error));
       return;
     }
@@ -327,8 +425,13 @@ export function SessionRunner({
     // Etapa F: mesmo raciocínio de handleSaveSet — só dispara na transição.
     const wasIncomplete = setsState.some((s) => s.status === "pending");
 
-    const nextSets = setsState.map((s) =>
-      valuesBySetId.has(s.id) ? { ...s, status: "completed" as const, ...valuesBySetId.get(s.id)! } : s
+    let nextSets = setsState.map((s) =>
+      valuesBySetId.has(s.id) ? { ...s, status: "completed" as const, ...toSetColumns(valuesBySetId.get(s.id)!) } : s
+    );
+    for (const e of entries) nextSets = withExerciseLoad(nextSets, e.exerciseId, e.values.weightKg);
+    const roundExerciseIds = new Set(entries.map((e) => e.exerciseId));
+    const previousRoundSets = new Map(
+      setsState.filter((s) => roundExerciseIds.has(s.session_exercise_id)).map((s) => [s.id, s])
     );
     setSetsState(nextSets);
     setSavingIds((prev) => {
@@ -362,7 +465,14 @@ export function SessionRunner({
     });
 
     if (failedSetIds.size > 0) {
-      setSetsState((prev) => prev.map((s) => (failedSetIds.has(s.id) ? (previousBySetId.get(s.id) ?? s) : s)));
+      // Volta ao estado anterior todas as séries dos exercícios que falharam
+      // (a série da rodada e a carga replicada nas séries já concluídas).
+      const failedExerciseIds = new Set(entries.filter((e) => failedSetIds.has(e.setId)).map((e) => e.exerciseId));
+      setSetsState((prev) =>
+        prev.map((s) =>
+          failedExerciseIds.has(s.session_exercise_id) ? (previousRoundSets.get(s.id) ?? previousBySetId.get(s.id) ?? s) : s
+        )
+      );
       setErrors((prev) => {
         const next = new Map(prev);
         failedMessages.forEach((msg, id) => next.set(id, msg));
@@ -543,7 +653,7 @@ export function SessionRunner({
                     .sort((a, b) => a.set_number - b.set_number);
                   const currentSet = exSets.find((s) => s.set_number === currentRound && s.status === "pending");
                   if (!currentSet) return [];
-                  return [{ exercise, set: currentSet, defaults: getDefaultsForSet(exercise, exSets, currentSet) }];
+                  return [{ exercise, set: currentSet, defaults: getDefaultsForSet(exercise, currentSet) }];
                 })
               : [];
 
@@ -560,9 +670,21 @@ export function SessionRunner({
                   editingSetId={editingSetId}
                   onStartEdit={setEditingSetId}
                   onCancelEdit={() => setEditingSetId(null)}
-                  onSave={(setId, values) =>
-                    handleSaveSet(setId, exercise.id, groupKey, clusterExerciseIds, roundRestSeconds, values)
-                  }
+                  onSave={(setId, values) => {
+                    const weightKg = resolveExerciseLoad(exercise);
+                    if (weightKg !== null && Number.isNaN(weightKg)) {
+                      setLoadError(exercise.id, "Carga inválida — use só números (ex.: 12,5).");
+                      return;
+                    }
+                    void handleSaveSet(setId, exercise.id, groupKey, clusterExerciseIds, roundRestSeconds, {
+                      ...values,
+                      weightKg,
+                    });
+                  }}
+                  loadValue={loadInputs.get(exercise.id) ?? ""}
+                  loadError={loadErrors.get(exercise.id) ?? null}
+                  onLoadChange={(v) => handleLoadChange(exercise.id, v)}
+                  onLoadCommit={() => void handleLoadCommit(exercise)}
                   onUndo={handleUndoSet}
                   savingIds={savingIds}
                   errors={errors}
@@ -589,7 +711,19 @@ export function SessionRunner({
                   roundRestSeconds={roundRestSeconds}
                   savingIds={savingIds}
                   errors={errors}
-                  onSaveRound={handleSaveRound}
+                  onSaveRound={(gk, rn, ids, rest, payload) => {
+                    const withLoads: { setId: string; exerciseId: string; values: SetValues }[] = [];
+                    for (const entry of payload) {
+                      const exercise = cluster.find((ex) => ex.id === entry.exerciseId)!;
+                      const weightKg = resolveExerciseLoad(exercise);
+                      if (weightKg !== null && Number.isNaN(weightKg)) {
+                        setLoadError(exercise.id, "Carga inválida — use só números (ex.: 12,5).");
+                        return;
+                      }
+                      withLoads.push({ ...entry, values: { ...entry.values, weightKg } });
+                    }
+                    void handleSaveRound(gk, rn, ids, rest, withLoads);
+                  }}
                 />
               )}
             </div>
@@ -800,6 +934,10 @@ function ExerciseCard({
   onToggleCollapse,
   showRestHint,
   hideCurrentForm,
+  loadValue,
+  loadError,
+  onLoadChange,
+  onLoadCommit,
 }: {
   exercise: SessionExerciseForRunner;
   exSetsSorted: SessionSetForRunner[];
@@ -807,7 +945,7 @@ function ExerciseCard({
   editingSetId: string | null;
   onStartEdit: (setId: string) => void;
   onCancelEdit: () => void;
-  onSave: (setId: string, values: SetValues) => void;
+  onSave: (setId: string, values: SetFieldValues) => void;
   onUndo: (setId: string) => void;
   savingIds: Set<string>;
   errors: Map<string, string>;
@@ -819,7 +957,13 @@ function ExerciseCard({
   /** Etapa C: true num bloco agrupado — a série corrente é preenchida pelo
       `RoundForm` (conclusão unificada), não aqui individualmente. */
   hideCurrentForm: boolean;
+  /** Carga por exercício: texto do campo de carga (vale pra todas as séries). */
+  loadValue: string;
+  loadError: string | null;
+  onLoadChange: (value: string) => void;
+  onLoadCommit: () => void;
 }) {
+  const usesLoad = metricUsesLoad(exercise.metric_type);
   const isComplete = exSetsSorted.length > 0 && exSetsSorted.every((s) => s.status !== "pending");
   const hasEditingSet = editingSetId !== null && exSetsSorted.some((s) => s.id === editingSetId);
   // Etapa D: qualquer card pode ser colapsado/expandido manualmente, não só
@@ -836,7 +980,7 @@ function ExerciseCard({
     `${exercise.sets}× ${exercise.reps_min ?? "?"}–${exercise.reps_max ?? "?"}`,
     // Referência do template (nunca preenche o campo — Etapa B). A carga
     // REAL da última vez aparece perto do campo, dentro do SetForm.
-    exercise.initial_load_kg ? `sugestão ${exercise.initial_load_kg} kg` : null,
+    exercise.initial_load_kg ? `sugestão ${formatKg(exercise.initial_load_kg)}` : null,
     exercise.duration_target_seconds ? `${exercise.duration_target_seconds}s` : null,
     exercise.distance_target_meters ? `${exercise.distance_target_meters}m` : null,
     showRestHint && exercise.rest_seconds ? `descanso ${exercise.rest_seconds}s` : null,
@@ -862,8 +1006,8 @@ function ExerciseCard({
             <span className="font-medium">{exercise.exercise_name}</span>
             <span className="text-xs text-muted-foreground">
               {completedCount}/{exercise.sets} séries {isComplete ? "concluídas" : "feitas"}
-              {lastCompleted?.weight_kg != null ? ` · última ${lastCompleted.weight_kg}kg` : ""}
-              {lastCompleted?.reps != null ? ` × ${lastCompleted.reps}` : ""}
+              {usesLoad && loadValue.trim() !== "" ? ` · ${loadValue.trim()}kg` : ""}
+              {lastCompleted?.reps != null ? ` · última ${lastCompleted.reps} reps` : ""}
             </span>
           </div>
         </div>
@@ -894,6 +1038,16 @@ function ExerciseCard({
           </button>
         )}
       </div>
+
+      {usesLoad && (
+        <ExerciseLoadField
+          exercise={exercise}
+          value={loadValue}
+          error={loadError}
+          onChange={onLoadChange}
+          onCommit={onLoadCommit}
+        />
+      )}
 
       <div className="flex flex-col gap-2">
         {exSetsSorted.map((set) => {
@@ -943,7 +1097,6 @@ function ExerciseCard({
                     Série {set.set_number}
                     {" — "}
                     {[
-                      set.weight_kg != null ? `${set.weight_kg}kg` : null,
                       set.reps != null ? `${set.reps} reps` : null,
                       set.duration_seconds != null ? `${set.duration_seconds}s` : null,
                       set.distance_meters != null ? `${set.distance_meters}m` : null,
@@ -958,7 +1111,7 @@ function ExerciseCard({
           }
 
           // Corrente (pending, editável agora) ou uma série concluída reaberta.
-          const defaults = getDefaultsForSet(exercise, exSetsSorted, set);
+          const defaults = getDefaultsForSet(exercise, set);
           return (
             <SetForm
               key={set.id}
@@ -979,25 +1132,9 @@ function ExerciseCard({
   );
 }
 
-/**
- * Etapa B: `exercise.general_load_kg` só existe quando há carga REAL já
- * registrada (nesta sessão, via `priorWithWeight`, ou numa sessão
- * anterior, via o valor que `start_workout_session` já trouxe) — nunca é
- * a carga inicial prescrita no template (`initial_load_kg`, mostrada à
- * parte como referência). Por isso um exercício inédito naturalmente cai
- * em `null` aqui, e o campo de carga começa vazio.
- */
-function getDefaultsForSet(
-  exercise: SessionExerciseForRunner,
-  exSetsSorted: SessionSetForRunner[],
-  set: SessionSetForRunner
-): SetValues {
-  const priorWithWeight = [...exSetsSorted]
-    .reverse()
-    .find((s) => s.set_number < set.set_number && s.weight_kg != null);
-
+/** Valores iniciais dos campos de uma série (a carga não entra — é por exercício). */
+function getDefaultsForSet(exercise: SessionExerciseForRunner, set: SessionSetForRunner): SetFieldValues {
   return {
-    weightKg: set.weight_kg ?? priorWithWeight?.weight_kg ?? exercise.general_load_kg ?? null,
     reps: set.reps ?? exercise.reps_max ?? exercise.reps_min ?? null,
     durationSeconds: set.duration_seconds ?? exercise.duration_target_seconds ?? null,
     distanceMeters: set.distance_meters ?? exercise.distance_target_meters ?? null,
@@ -1005,32 +1142,52 @@ function getDefaultsForSet(
 }
 
 /**
- * Referência informativa de carga (Etapa B) — sempre um `<span>` inerte,
- * nunca ligado ao estado do campo. Compartilhado entre `SetForm` (série
- * avulsa) e `RoundForm` (Etapa C: conclusão unificada de bi-set/tri-set).
+ * Carga por exercício: um único campo no card do exercício, que vale pra
+ * todas as séries. Digitar e sair do campo já atualiza as séries
+ * concluídas; as próximas séries usam o mesmo valor ao serem concluídas.
+ * A carga sugerida no template (`initial_load_kg`) continua só como
+ * referência (Etapa B) — nunca preenche o campo sozinha.
  */
-function LoadReferenceHint({
-  lastRealWeightKg,
-  initialLoadKg,
+function ExerciseLoadField({
+  exercise,
+  value,
+  error,
+  onChange,
+  onCommit,
 }: {
-  lastRealWeightKg: number | null;
-  initialLoadKg: number | null;
+  exercise: SessionExerciseForRunner;
+  value: string;
+  error: string | null;
+  onChange: (value: string) => void;
+  onCommit: () => void;
 }) {
-  if (lastRealWeightKg != null) {
-    return (
-      <span className="text-[11px] font-normal normal-case text-muted-foreground">
-        Última vez: {lastRealWeightKg}kg
+  return (
+    <div className="flex flex-col gap-1 rounded-xl border border-border bg-secondary/20 p-2.5">
+      <label className="flex items-center gap-3 text-xs font-medium text-muted-foreground">
+        <span className="shrink-0">Carga do exercício</span>
+        <Input
+          inputMode="decimal"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          onBlur={onCommit}
+          placeholder={exercise.initial_load_kg != null ? formatDecimalInput(exercise.initial_load_kg) : "0"}
+          className="h-9 max-w-28 text-right"
+          aria-label={`Carga de ${exercise.exercise_name} em kg`}
+        />
+        <span className="shrink-0">kg</span>
+      </label>
+      <span className="text-[11px] text-muted-foreground">
+        {value.trim() === "" && exercise.initial_load_kg != null
+          ? `Sugestão do treino: ${formatKg(exercise.initial_load_kg)} (nunca feito antes)`
+          : "Vale para todas as séries."}
       </span>
-    );
-  }
-  if (initialLoadKg != null) {
-    return (
-      <span className="text-[11px] font-normal normal-case text-muted-foreground">
-        Sugestão do treino: {initialLoadKg}kg (nunca feito antes)
-      </span>
-    );
-  }
-  return null;
+      {error && (
+        <p className="text-xs text-destructive" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
 }
 
 /**
@@ -1042,44 +1199,27 @@ function LoadReferenceHint({
  */
 function SetFieldsInputs({
   exercise,
-  weight,
   reps,
   duration,
   distance,
-  onWeightChange,
   onRepsChange,
   onDurationChange,
   onDistanceChange,
-  loadReference,
 }: {
   exercise: SessionExerciseForRunner;
-  weight: string;
   reps: string;
   duration: string;
   distance: string;
-  onWeightChange: (value: string) => void;
   onRepsChange: (value: string) => void;
   onDurationChange: (value: string) => void;
   onDistanceChange: (value: string) => void;
-  loadReference?: ReactNode;
 }) {
   const usesReps = metricUsesReps(exercise.metric_type);
-  const usesLoad = metricUsesLoad(exercise.metric_type);
   const usesDuration = metricUsesDuration(exercise.metric_type);
   const usesDistance = metricUsesDistance(exercise.metric_type);
 
   return (
     <div className="flex flex-wrap gap-2">
-      {usesLoad && (
-        <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs text-muted-foreground">
-          Carga (kg)
-          <Input inputMode="decimal" value={weight} onChange={(e) => onWeightChange(e.target.value)} placeholder="0" />
-          {/* Etapa B: puramente informativo — nunca reescreve o campo, nem
-              quando o valor de referência muda entre renders (o campo é
-              decidido só pelo próprio estado de quem chama este componente). */}
-          {loadReference}
-        </label>
-      )}
       {usesReps && (
         <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs text-muted-foreground">
           Reps
@@ -1130,35 +1270,34 @@ function SetForm({
 }: {
   exercise: SessionExerciseForRunner;
   set: SessionSetForRunner;
-  defaults: SetValues;
+  defaults: SetFieldValues;
   saving: boolean;
   error: string | null;
   isEditingCompleted: boolean;
-  onSave: (values: SetValues) => void;
+  onSave: (values: SetFieldValues) => void;
   onCancel: () => void;
   onUndo: () => void;
 }) {
   const usesReps = metricUsesReps(exercise.metric_type);
-  const usesLoad = metricUsesLoad(exercise.metric_type);
   const usesDuration = metricUsesDuration(exercise.metric_type);
-  const usesDistance = metricUsesDistance(exercise.metric_type);
 
   // key={set.id} no ponto de uso remonta este form ao trocar de série, então
   // é seguro inicializar o estado local só a partir dos defaults recebidos.
-  const [weight, setWeight] = useState(defaults.weightKg?.toString() ?? "");
   const [reps, setReps] = useState(defaults.reps?.toString() ?? "");
   const [duration, setDuration] = useState(defaults.durationSeconds?.toString() ?? "");
-  const [distance, setDistance] = useState(defaults.distanceMeters?.toString() ?? "");
+  const [distance, setDistance] = useState(formatDecimalInput(defaults.distanceMeters));
+  const [localError, setLocalError] = useState<string | null>(null);
 
   const primaryFilled = usesDuration ? duration.trim() !== "" : usesReps ? reps.trim() !== "" : true;
 
   function handleSubmit() {
-    onSave({
-      weightKg: usesLoad && weight.trim() !== "" ? Number(weight) : null,
-      reps: usesReps && reps.trim() !== "" ? Number(reps) : null,
-      durationSeconds: usesDuration && duration.trim() !== "" ? Number(duration) : null,
-      distanceMeters: usesDistance && distance.trim() !== "" ? Number(distance) : null,
-    });
+    const values = parseSetFields(exercise, { reps, duration, distance });
+    if (!values) {
+      setLocalError("Valor inválido — use só números (ex.: 12 ou 1,5).");
+      return;
+    }
+    setLocalError(null);
+    onSave(values);
   }
 
   return (
@@ -1171,19 +1310,19 @@ function SetForm({
       <p className="text-xs font-medium text-muted-foreground">Série {set.set_number}</p>
       <SetFieldsInputs
         exercise={exercise}
-        weight={weight}
         reps={reps}
         duration={duration}
         distance={distance}
-        onWeightChange={setWeight}
         onRepsChange={setReps}
         onDurationChange={setDuration}
         onDistanceChange={setDistance}
-        loadReference={
-          <LoadReferenceHint lastRealWeightKg={defaults.weightKg} initialLoadKg={exercise.initial_load_kg} />
-        }
       />
 
+      {localError && (
+        <p className="text-xs text-destructive" role="alert">
+          {localError}
+        </p>
+      )}
       {error && (
         <p className="text-xs text-destructive" role="alert">
           {error} — os valores digitados foram mantidos, toque em concluir para tentar de novo.
@@ -1212,10 +1351,21 @@ function SetForm({
 type RoundEntry = {
   exercise: SessionExerciseForRunner;
   set: SessionSetForRunner;
-  defaults: SetValues;
+  defaults: SetFieldValues;
 };
 
-type RoundFieldValues = { weight: string; reps: string; duration: string; distance: string };
+type RoundFieldValues = { reps: string; duration: string; distance: string };
+
+const EMPTY_ROUND_FIELDS: RoundFieldValues = { reps: "", duration: "", distance: "" };
+
+/** Lê os campos de texto de uma série; `null` se algum valor for inválido. */
+function parseSetFields(exercise: SessionExerciseForRunner, fields: RoundFieldValues): SetFieldValues | null {
+  const reps = metricUsesReps(exercise.metric_type) ? parseIntegerInput(fields.reps) : null;
+  const durationSeconds = metricUsesDuration(exercise.metric_type) ? parseIntegerInput(fields.duration) : null;
+  const distanceMeters = metricUsesDistance(exercise.metric_type) ? parseDecimalInput(fields.distance) : null;
+  if ([reps, durationSeconds, distanceMeters].some((v) => v !== null && Number.isNaN(v))) return null;
+  return { reps, durationSeconds, distanceMeters };
+}
 
 /**
  * Etapa C: conclusão unificada de bi-set/tri-set/superset — um único toque
@@ -1249,7 +1399,7 @@ function RoundForm({
     roundNumber: number,
     clusterExerciseIds: string[],
     roundRestSeconds: number,
-    entries: { setId: string; exerciseId: string; values: SetValues }[]
+    entries: { setId: string; exerciseId: string; values: SetFieldValues }[]
   ) => void;
 }) {
   // key={roundKey(groupKey, roundNumber)} no ponto de uso remonta este form
@@ -1261,10 +1411,9 @@ function RoundForm({
         entries.map((e) => [
           e.exercise.id,
           {
-            weight: e.defaults.weightKg?.toString() ?? "",
             reps: e.defaults.reps?.toString() ?? "",
             duration: e.defaults.durationSeconds?.toString() ?? "",
-            distance: e.defaults.distanceMeters?.toString() ?? "",
+            distance: formatDecimalInput(e.defaults.distanceMeters),
           },
         ])
       )
@@ -1273,12 +1422,13 @@ function RoundForm({
   function updateField(exerciseId: string, field: keyof RoundFieldValues, value: string) {
     setFieldsByExercise((prev) => {
       const next = new Map(prev);
-      const current = next.get(exerciseId) ?? { weight: "", reps: "", duration: "", distance: "" };
+      const current = next.get(exerciseId) ?? EMPTY_ROUND_FIELDS;
       next.set(exerciseId, { ...current, [field]: value });
       return next;
     });
   }
 
+  const [localError, setLocalError] = useState<string | null>(null);
   const saving = entries.some((e) => savingIds.has(e.set.id));
   const combinedError = entries.map((e) => errors.get(e.set.id)).find((msg) => Boolean(msg)) ?? null;
 
@@ -1291,21 +1441,16 @@ function RoundForm({
   });
 
   function handleSubmit() {
-    const payload = entries.map((e) => {
-      const fields = fieldsByExercise.get(e.exercise.id) ?? { weight: "", reps: "", duration: "", distance: "" };
-      return {
-        setId: e.set.id,
-        exerciseId: e.exercise.id,
-        values: {
-          weightKg: metricUsesLoad(e.exercise.metric_type) && fields.weight.trim() !== "" ? Number(fields.weight) : null,
-          reps: metricUsesReps(e.exercise.metric_type) && fields.reps.trim() !== "" ? Number(fields.reps) : null,
-          durationSeconds:
-            metricUsesDuration(e.exercise.metric_type) && fields.duration.trim() !== "" ? Number(fields.duration) : null,
-          distanceMeters:
-            metricUsesDistance(e.exercise.metric_type) && fields.distance.trim() !== "" ? Number(fields.distance) : null,
-        },
-      };
-    });
+    const payload: { setId: string; exerciseId: string; values: SetFieldValues }[] = [];
+    for (const e of entries) {
+      const values = parseSetFields(e.exercise, fieldsByExercise.get(e.exercise.id) ?? EMPTY_ROUND_FIELDS);
+      if (!values) {
+        setLocalError(`Valor inválido em ${e.exercise.exercise_name} — use só números (ex.: 12 ou 1,5).`);
+        return;
+      }
+      payload.push({ setId: e.set.id, exerciseId: e.exercise.id, values });
+    }
+    setLocalError(null);
     onSaveRound(groupKey, roundNumber, clusterExerciseIds, roundRestSeconds, payload);
   }
 
@@ -1314,28 +1459,28 @@ function RoundForm({
       <p className="text-xs font-medium text-muted-foreground">Rodada {roundNumber} — conclusão unificada</p>
 
       {entries.map((e) => {
-        const fields = fieldsByExercise.get(e.exercise.id) ?? { weight: "", reps: "", duration: "", distance: "" };
+        const fields = fieldsByExercise.get(e.exercise.id) ?? EMPTY_ROUND_FIELDS;
         return (
           <div key={e.exercise.id} className="flex flex-col gap-1.5 rounded-lg bg-card/60 p-2">
             <p className="text-xs font-medium">{e.exercise.exercise_name}</p>
             <SetFieldsInputs
               exercise={e.exercise}
-              weight={fields.weight}
               reps={fields.reps}
               duration={fields.duration}
               distance={fields.distance}
-              onWeightChange={(v) => updateField(e.exercise.id, "weight", v)}
               onRepsChange={(v) => updateField(e.exercise.id, "reps", v)}
               onDurationChange={(v) => updateField(e.exercise.id, "duration", v)}
               onDistanceChange={(v) => updateField(e.exercise.id, "distance", v)}
-              loadReference={
-                <LoadReferenceHint lastRealWeightKg={e.defaults.weightKg} initialLoadKg={e.exercise.initial_load_kg} />
-              }
             />
           </div>
         );
       })}
 
+      {localError && (
+        <p className="text-xs text-destructive" role="alert">
+          {localError}
+        </p>
+      )}
       {combinedError && (
         <p className="text-xs text-destructive" role="alert">
           {combinedError} — os valores digitados foram mantidos, toque em concluir para tentar de novo.

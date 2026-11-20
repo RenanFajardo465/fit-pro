@@ -19,15 +19,65 @@ type CompleteSetInput = SetValues & {
 };
 
 /**
+ * Rejeita NaN/Infinity/negativo antes de chegar no banco. Sem isso, um
+ * `NaN` (ex.: "12,5" convertido com Number() no client) virava `null` no
+ * JSON do supabase-js e a carga era perdida em silêncio.
+ */
+function invalidValue(values: SetValues): string | null {
+  const entries: [string, number | null][] = [
+    ["Carga", values.weightKg],
+    ["Repetições", values.reps],
+    ["Duração", values.durationSeconds],
+    ["Distância", values.distanceMeters],
+  ];
+  for (const [label, value] of entries) {
+    if (value === null) continue;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      return `${label} inválida — use só números (ex.: 12,5).`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Carga por exercício: grava a carga em `session_exercises.general_load_kg`
+ * (lido por `start_workout_session` pra sugerir a carga da próxima vez) e
+ * replica o mesmo valor em TODAS as séries já concluídas do exercício nesta
+ * sessão — a carga não varia mais por série.
+ */
+async function applyExerciseLoad(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  userId: string,
+  sessionExerciseId: string,
+  weightKg: number
+): Promise<string | null> {
+  const { error: exError } = await supabase
+    .from("session_exercises")
+    .update({ general_load_kg: weightKg })
+    .eq("id", sessionExerciseId)
+    .eq("user_id", userId);
+  if (exError) return `Erro ao salvar carga: ${exError.message}`;
+
+  const { error: setsError } = await supabase
+    .from("session_sets")
+    .update({ weight_kg: weightKg })
+    .eq("session_exercise_id", sessionExerciseId)
+    .eq("user_id", userId)
+    .eq("status", "completed");
+  if (setsError) return `Erro ao replicar carga nas séries: ${setsError.message}`;
+
+  return null;
+}
+
+/**
  * Marca uma série como concluída — ou atualiza os valores de uma série já
  * concluída, ao reabrir para correção (mesmo endpoint para os dois casos).
- * Também atualiza a carga geral do exercício nesta sessão (general_load_kg)
- * para o último peso registrado: é esse campo que `start_workout_session`
- * lê para sugerir carga na próxima vez que o exercício aparecer (Fase 0,
- * seção 13) — sem essa atualização, a sugestão nunca refletiria o que foi
- * realmente usado, só a carga inicial prescrita no template.
+ * Se vier carga, ela vale para o exercício inteiro (ver `applyExerciseLoad`).
  */
 export async function completeSet(input: CompleteSetInput): Promise<SetActionResult> {
+  const invalid = invalidValue(input);
+  if (invalid) return { error: invalid };
+
   const supabase = await createClient();
   const {
     data: { user },
@@ -50,13 +100,36 @@ export async function completeSet(input: CompleteSetInput): Promise<SetActionRes
   if (setError) return { error: `Erro ao salvar série: ${setError.message}` };
 
   if (input.weightKg !== null) {
-    const { error: exError } = await supabase
-      .from("session_exercises")
-      .update({ general_load_kg: input.weightKg })
-      .eq("id", input.sessionExerciseId)
-      .eq("user_id", user.id);
-    if (exError) return { error: `Erro ao salvar carga: ${exError.message}` };
+    const loadError = await applyExerciseLoad(supabase, user.id, input.sessionExerciseId, input.weightKg);
+    if (loadError) return { error: loadError };
   }
+
+  revalidatePath(`/treino/sessao/${input.sessionId}`);
+  return { ok: true };
+}
+
+/**
+ * Altera a carga do exercício depois de já ter séries concluídas (o usuário
+ * corrigiu o campo de carga do card) — atualiza a carga do exercício e
+ * todas as séries concluídas dele, sem mexer em reps/status.
+ */
+export async function setExerciseLoad(input: {
+  sessionId: string;
+  sessionExerciseId: string;
+  weightKg: number;
+}): Promise<SetActionResult> {
+  if (typeof input.weightKg !== "number" || !Number.isFinite(input.weightKg) || input.weightKg < 0) {
+    return { error: "Carga inválida — use só números (ex.: 12,5)." };
+  }
+
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { error: "Sessão expirada — faça login novamente." };
+
+  const loadError = await applyExerciseLoad(supabase, user.id, input.sessionExerciseId, input.weightKg);
+  if (loadError) return { error: loadError };
 
   revalidatePath(`/treino/sessao/${input.sessionId}`);
   return { ok: true };

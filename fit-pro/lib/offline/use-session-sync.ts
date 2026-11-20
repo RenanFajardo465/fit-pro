@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect } from "react";
-import { completeSet, uncompleteSet, type SetActionResult } from "@/lib/actions/session-sets";
+import { completeSet, uncompleteSet, setExerciseLoad, type SetActionResult } from "@/lib/actions/session-sets";
 import { useSessionSyncStore, type QueuedMutation } from "@/lib/offline/session-sync-store";
 
 type CompleteSetInput = Parameters<typeof completeSet>[0];
 type UncompleteSetInput = Parameters<typeof uncompleteSet>[0];
+type SetExerciseLoadInput = Parameters<typeof setExerciseLoad>[0];
 
 /** Fetch falhando por falta de rede lança TypeError (ou RSC/Next relança algo que menciona "fetch"/"network"). */
 function isNetworkError(error: unknown): boolean {
@@ -90,5 +91,21 @@ export function useSessionSync() {
     }
   }
 
-  return { queueLength, isSyncing, isOnline, safeCompleteSet, safeUncompleteSet };
+  async function safeSetExerciseLoad(input: SetExerciseLoadInput): Promise<SetActionResult> {
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      await enqueue({ id: newMutationId(), kind: "load", input, queuedAt: Date.now() } satisfies QueuedMutation);
+      return { ok: true };
+    }
+    try {
+      return await setExerciseLoad(input);
+    } catch (error) {
+      if (isNetworkError(error)) {
+        await enqueue({ id: newMutationId(), kind: "load", input, queuedAt: Date.now() } satisfies QueuedMutation);
+        return { ok: true };
+      }
+      throw error;
+    }
+  }
+
+  return { queueLength, isSyncing, isOnline, safeCompleteSet, safeUncompleteSet, safeSetExerciseLoad };
 }

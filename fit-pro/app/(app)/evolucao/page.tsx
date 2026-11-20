@@ -5,10 +5,11 @@ import {
   getCompletedSetHistory,
   computePersonalRecords,
   computeWeeklyVolume,
-  listDistinctExercises,
+  listExercisesWithLoad,
 } from "@/lib/workout/evolution";
 import { VolumeChart } from "@/components/workout/volume-chart";
 import { LoadProgressChart } from "@/components/workout/load-progress-chart";
+import { formatKg } from "@/lib/workout/parse-number";
 
 function formatDateShort(isoDate: string): string {
   const [y, m, d] = isoDate.split("-").map(Number);
@@ -25,7 +26,7 @@ export default async function EvolucaoPage() {
 
   const history = await getCompletedSetHistory(supabase, user!.id);
   const weeklyVolume = computeWeeklyVolume(history);
-  const exercises = listDistinctExercises(history);
+  const exercises = listExercisesWithLoad(history);
   const prs = Array.from(computePersonalRecords(history).values()).sort(
     (a, b) => b.maxWeightKg - a.maxWeightKg
   );
@@ -44,7 +45,8 @@ export default async function EvolucaoPage() {
       ) : (
         <>
           <Card className="flex flex-col gap-2">
-            <p className="text-sm font-medium">Progresso de carga por exercício</p>
+            <p className="text-sm font-medium">Evolução de carga por exercício</p>
+            <p className="text-xs text-muted-foreground">Carga usada no exercício em cada treino concluído.</p>
             <LoadProgressChart exercises={exercises} records={history} />
           </Card>
 
@@ -64,7 +66,7 @@ export default async function EvolucaoPage() {
                 <li key={pr.exerciseId} className="flex items-center justify-between text-sm">
                   <span>{pr.exerciseName}</span>
                   <span className="text-right text-muted-foreground">
-                    {pr.maxWeightKg}kg
+                    {formatKg(pr.maxWeightKg)}
                     <span className="ml-1 text-xs">· {formatDateShort(pr.sessionDate)}</span>
                   </span>
                 </li>

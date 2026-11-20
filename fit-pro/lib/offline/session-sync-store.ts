@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { get as idbGet, set as idbSet } from "idb-keyval";
-import { completeSet, uncompleteSet, type SetActionResult } from "@/lib/actions/session-sets";
+import { completeSet, uncompleteSet, setExerciseLoad, type SetActionResult } from "@/lib/actions/session-sets";
 
 /**
  * Resiliência offline da execução de treino (Fase 0, seção 11): uma fila de
@@ -17,10 +17,12 @@ const STORAGE_KEY = "fitpro-offline-set-queue-v1";
 
 type CompleteSetInput = Parameters<typeof completeSet>[0];
 type UncompleteSetInput = Parameters<typeof uncompleteSet>[0];
+type SetExerciseLoadInput = Parameters<typeof setExerciseLoad>[0];
 
 export type QueuedMutation =
   | { id: string; kind: "complete"; input: CompleteSetInput; queuedAt: number }
-  | { id: string; kind: "uncomplete"; input: UncompleteSetInput; queuedAt: number };
+  | { id: string; kind: "uncomplete"; input: UncompleteSetInput; queuedAt: number }
+  | { id: string; kind: "load"; input: SetExerciseLoadInput; queuedAt: number };
 
 type SessionSyncState = {
   queue: QueuedMutation[];
@@ -90,7 +92,12 @@ export const useSessionSyncStore = create<SessionSyncState>((set, get) => ({
         const [first, ...rest] = get().queue;
         let result: SetActionResult;
         try {
-          result = first.kind === "complete" ? await completeSet(first.input) : await uncompleteSet(first.input);
+          result =
+            first.kind === "complete"
+              ? await completeSet(first.input)
+              : first.kind === "load"
+                ? await setExerciseLoad(first.input)
+                : await uncompleteSet(first.input);
         } catch {
           break;
         }

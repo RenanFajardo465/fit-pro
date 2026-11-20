@@ -102,21 +102,33 @@ export function computeWeeklyVolume(records: CompletedSetRecord[]): WeeklyVolume
     .sort((a, b) => (a.weekStart < b.weekStart ? -1 : 1));
 }
 
-export type ExerciseLoadPoint = { sessionDate: string; maxWeightKg: number };
+export type ExerciseLoadPoint = { sessionId: string; sessionDate: string; loadKg: number };
 
-/** Progresso de carga: maior peso usado NAQUELA sessão (não toda série isolada) pro exercício escolhido, uma por sessão, em ordem cronológica. */
+/**
+ * Carga do exercício por treino: UM ponto por sessão — a carga usada no
+ * exercício naquele treino (desde a "carga por exercício", todas as séries
+ * têm o mesmo peso; em sessões antigas, com peso por série, vale a maior
+ * carga usada). Nunca um ponto por série.
+ */
 export function computeLoadProgress(records: CompletedSetRecord[], exerciseId: string): ExerciseLoadPoint[] {
-  const bySession = new Map<string, { date: string; max: number }>();
+  const bySession = new Map<string, ExerciseLoadPoint>();
   for (const r of records) {
     if (r.exerciseId !== exerciseId || r.weightKg === null) continue;
     const existing = bySession.get(r.sessionId);
-    if (!existing || r.weightKg > existing.max) {
-      bySession.set(r.sessionId, { date: r.sessionDate, max: r.weightKg });
+    if (!existing || r.weightKg > existing.loadKg) {
+      bySession.set(r.sessionId, { sessionId: r.sessionId, sessionDate: r.sessionDate, loadKg: r.weightKg });
     }
   }
-  return Array.from(bySession.values())
-    .map((v) => ({ sessionDate: v.date, maxWeightKg: v.max }))
-    .sort((a, b) => (a.sessionDate < b.sessionDate ? -1 : 1));
+  return Array.from(bySession.values()).sort((a, b) => (a.sessionDate < b.sessionDate ? -1 : 1));
+}
+
+/** Exercícios com pelo menos um treino concluído COM carga — os únicos que fazem sentido no gráfico de carga. */
+export function listExercisesWithLoad(records: CompletedSetRecord[]): { id: string; name: string }[] {
+  const map = new Map<string, string>();
+  for (const r of records) if (r.weightKg !== null) map.set(r.exerciseId, r.exerciseName);
+  return Array.from(map.entries())
+    .map(([id, name]) => ({ id, name }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export function listDistinctExercises(records: CompletedSetRecord[]): { id: string; name: string }[] {
