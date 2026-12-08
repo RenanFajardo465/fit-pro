@@ -269,6 +269,39 @@ export type Database = {
           },
         ];
       };
+      coach_students: {
+        Row: { id: string; coach_id: string; student_id: string; created_at: string };
+        Insert: { id?: string; coach_id: string; student_id: string; created_at?: string };
+        Update: { id?: string; coach_id?: string; student_id?: string; created_at?: string };
+        Relationships: [];
+      };
+      coach_invites: {
+        Row: {
+          code: string;
+          coach_id: string;
+          created_at: string;
+          expires_at: string;
+          used_by: string | null;
+          used_at: string | null;
+        };
+        Insert: {
+          code: string;
+          coach_id: string;
+          created_at?: string;
+          expires_at?: string;
+          used_by?: string | null;
+          used_at?: string | null;
+        };
+        Update: {
+          code?: string;
+          coach_id?: string;
+          created_at?: string;
+          expires_at?: string;
+          used_by?: string | null;
+          used_at?: string | null;
+        };
+        Relationships: [];
+      };
       csv_import_batches: {
         Row: {
           id: string;
@@ -1282,6 +1315,30 @@ export type Database = {
       import_workout_csv: {
         Args: { p_file_name: string; p_workouts: Json };
         Returns: Json;
+      };
+      import_workout_csv_for_user: {
+        Args: { p_user_id: string; p_file_name: string; p_workouts: Json };
+        Returns: Json;
+      };
+      create_coach_invite: {
+        Args: Record<string, never>;
+        Returns: string;
+      };
+      redeem_coach_invite: {
+        Args: { p_code: string };
+        Returns: string;
+      };
+      list_my_students: {
+        Args: Record<string, never>;
+        Returns: { student_id: string; display_name: string | null; email: string; linked_at: string }[];
+      };
+      list_my_coaches: {
+        Args: Record<string, never>;
+        Returns: { coach_id: string; display_name: string | null; email: string; linked_at: string }[];
+      };
+      is_coach_of: {
+        Args: { p_student_id: string };
+        Returns: boolean;
       };
       start_workout_session: {
         Args: { p_template_id: string; p_date: string };

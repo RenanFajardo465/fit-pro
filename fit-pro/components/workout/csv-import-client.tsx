@@ -2,19 +2,42 @@
 
 import { useMemo, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { Upload, AlertTriangle, CheckCircle2, FileWarning } from "lucide-react";
+import { Upload, AlertTriangle, CheckCircle2, FileWarning, HelpCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { MUSCLE_GROUP_LABELS, GROUP_TYPE_LABELS, type MuscleGroup } from "@/lib/workout/vocabulary";
 import { parseWorkoutCsv, type WorkoutCsvInput, type CsvRowIssue } from "@/lib/csv/workout-import";
 import { importWorkoutCsv } from "@/lib/actions/import-workout-csv";
+import { findSimilarByName, normalizeExerciseName } from "@/lib/workout/exercise-normalize";
+
+export type ImportExistingExercise = {
+  id: string;
+  name: string;
+  muscle_group: string;
+  aliases: string[];
+};
+
+/** Abaixo disso o nome é considerado diferente o bastante pra virar exercício novo sem perguntar. */
+const SIMILARITY_THRESHOLD = 0.55;
+
+type Resolution =
+  | { kind: "existing"; exercise: ImportExistingExercise }
+  | { kind: "ambiguous"; csvName: string; candidates: ImportExistingExercise[] }
+  | { kind: "new" };
+
+function muscleLabel(group: string) {
+  return MUSCLE_GROUP_LABELS[group as MuscleGroup] ?? group;
+}
 
 export function CsvImportWorkout({
-  existingExerciseNames,
+  existingExercises,
   existingTemplateCodes,
+  targetUserId,
 }: {
-  existingExerciseNames: string[];
+  existingExercises: ImportExistingExercise[];
   existingTemplateCodes: string[];
+  /** Modo treinador: importa na conta deste aluno. */
+  targetUserId?: string;
 }) {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -25,17 +48,63 @@ export function CsvImportWorkout({
   const [warnings, setWarnings] = useState<CsvRowIssue[]>([]);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  /** nome normalizado do CSV → id do exercício existente, ou "new". */
+  const [choices, setChoices] = useState<Record<string, string>>({});
+  /** nomes normalizados do CSV que devem virar sinônimo (padrão: sim). */
+  const [skipAlias, setSkipAlias] = useState<Set<string>>(new Set());
   const [isPending, startTransition] = useTransition();
 
-  const existingNamesLower = useMemo(
-    () => new Set(existingExerciseNames.map((n) => n.toLowerCase())),
-    [existingExerciseNames]
-  );
+  const existingByNormalized = useMemo(() => {
+    const map = new Map<string, ImportExistingExercise>();
+    for (const e of existingExercises) map.set(normalizeExerciseName(e.name), e);
+    for (const e of existingExercises) {
+      for (const a of e.aliases) {
+        const key = normalizeExerciseName(a);
+        if (!map.has(key)) map.set(key, e);
+      }
+    }
+    return map;
+  }, [existingExercises]);
   const existingCodesSet = useMemo(() => new Set(existingTemplateCodes), [existingTemplateCodes]);
+
+  // Uma resolução por nome distinto do CSV (normalizado).
+  const resolutions = useMemo(() => {
+    const map = new Map<string, Resolution>();
+    for (const w of workouts) {
+      for (const item of w.items) {
+        const key = normalizeExerciseName(item.exercise_name);
+        if (map.has(key)) continue;
+        const exact = existingByNormalized.get(key);
+        if (exact) {
+          map.set(key, { kind: "existing", exercise: exact });
+          continue;
+        }
+        const candidates = findSimilarByName(item.exercise_name, existingExercises, SIMILARITY_THRESHOLD)
+          .slice(0, 3)
+          .map((c) => c.item);
+        map.set(
+          key,
+          candidates.length > 0 ? { kind: "ambiguous", csvName: item.exercise_name, candidates } : { kind: "new" }
+        );
+      }
+    }
+    return map;
+  }, [workouts, existingByNormalized, existingExercises]);
+
+  const ambiguous = useMemo(
+    () =>
+      [...resolutions.entries()].filter(
+        (entry): entry is [string, Extract<Resolution, { kind: "ambiguous" }>] => entry[1].kind === "ambiguous"
+      ),
+    [resolutions]
+  );
+  const pendingDecisions = ambiguous.filter(([key]) => !choices[key]).length;
 
   async function handleFile(file: File) {
     setSubmitError(null);
     setSuccess(null);
+    setChoices({});
+    setSkipAlias(new Set());
     setFileName(file.name);
     const text = await file.text();
     setCsvText(text);
@@ -45,11 +114,30 @@ export function CsvImportWorkout({
     setWarnings(result.warnings);
   }
 
+  function choose(key: string, value: string) {
+    setChoices((prev) => ({ ...prev, [key]: value }));
+  }
+
+  function toggleAlias(key: string) {
+    setSkipAlias((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
   function handleConfirm() {
     if (!csvText || !fileName) return;
     setSubmitError(null);
+    const saveAsAlias = ambiguous
+      .map(([key]) => key)
+      .filter((key) => choices[key] && choices[key] !== "new" && !skipAlias.has(key));
     startTransition(async () => {
-      const result = await importWorkoutCsv(fileName, csvText);
+      const result = await importWorkoutCsv(fileName, csvText, targetUserId, {
+        exerciseChoices: choices,
+        saveAsAlias,
+      });
       if ("error" in result) {
         setSubmitError(result.error);
         return;
@@ -60,11 +148,48 @@ export function CsvImportWorkout({
       setWorkouts([]);
       setCsvText(null);
       setFileName(null);
+      setChoices({});
       router.refresh();
     });
   }
 
-  const canConfirm = workouts.length > 0 && errors.length === 0 && !isPending;
+  const canConfirm = workouts.length > 0 && errors.length === 0 && pendingDecisions === 0 && !isPending;
+
+  function renderBadge(key: string, csvName: string) {
+    const r = resolutions.get(key);
+    if (!r) return null;
+    if (r.kind === "existing") {
+      if (r.exercise.name.trim() === csvName.trim()) return null;
+      return (
+        <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[10px] text-muted-foreground">
+          usa: {r.exercise.name}
+        </span>
+      );
+    }
+    if (r.kind === "ambiguous") {
+      const choice = choices[key];
+      if (!choice) {
+        return (
+          <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">
+            escolha abaixo
+          </span>
+        );
+      }
+      if (choice !== "new") {
+        const chosen = r.candidates.find((c) => c.id === choice);
+        return (
+          <span className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[10px] text-muted-foreground">
+            usa: {chosen?.name}
+          </span>
+        );
+      }
+    }
+    return (
+      <span className="shrink-0 rounded-full bg-primary/15 px-2 py-0.5 text-[10px] text-primary">
+        novo exercício
+      </span>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-4">
@@ -132,6 +257,63 @@ export function CsvImportWorkout({
         </Card>
       )}
 
+      {ambiguous.length > 0 && (
+        <Card className="flex flex-col gap-3 border-amber-500/40 bg-amber-500/5">
+          <div className="flex items-start gap-2">
+            <HelpCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div>
+              <p className="text-sm font-medium">
+                {ambiguous.length} exercício(s) parecido(s) com os que já estão na biblioteca
+              </p>
+              <p className="text-xs text-muted-foreground">
+                Escolha se quer usar o exercício existente (mantém o histórico de cargas junto) ou criar um novo.
+              </p>
+            </div>
+          </div>
+
+          {ambiguous.map(([key, r]) => {
+            const choice = choices[key];
+            return (
+              <div key={key} className="flex flex-col gap-2 rounded-lg bg-background/60 p-2">
+                <p className="text-sm">
+                  No CSV: <span className="font-medium">{r.csvName}</span>
+                </p>
+                <div className="flex flex-col gap-1.5">
+                  {r.candidates.map((c) => (
+                    <Button
+                      key={c.id}
+                      type="button"
+                      size="sm"
+                      variant={choice === c.id ? "default" : "outline"}
+                      className="h-auto justify-start whitespace-normal py-1.5 text-left"
+                      onClick={() => choose(key, c.id)}
+                    >
+                      Usar &quot;{c.name}&quot;
+                      <span className="opacity-70"> · {muscleLabel(c.muscle_group)}</span>
+                    </Button>
+                  ))}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={choice === "new" ? "default" : "outline"}
+                    className="h-auto justify-start whitespace-normal py-1.5 text-left"
+                    onClick={() => choose(key, "new")}
+                  >
+                    Criar novo exercício &quot;{r.csvName}&quot;
+                  </Button>
+                </div>
+                {choice && choice !== "new" && (
+                  <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <input type="checkbox" checked={!skipAlias.has(key)} onChange={() => toggleAlias(key)} />
+                    Salvar &quot;{r.csvName}&quot; como sinônimo (próximas importações reconhecem sozinhas)
+                  </label>
+                )}
+              </div>
+            );
+          })}
+        </Card>
+      )}
+
       {workouts.length > 0 && (
         <div className="flex flex-col gap-3">
           <p className="text-sm text-muted-foreground">
@@ -160,33 +342,23 @@ export function CsvImportWorkout({
                 </div>
 
                 <ul className="flex flex-col gap-1">
-                  {w.items.map((item, i) => {
-                    const isNewExercise = !existingNamesLower.has(item.exercise_name.toLowerCase());
-                    return (
-                      <li
-                        key={i}
-                        className="flex items-center justify-between gap-2 rounded-lg bg-secondary/50 px-2 py-1.5 text-xs"
-                      >
-                        <span>
-                          {item.group_type !== "single" && (
-                            <span className="mr-1 text-muted-foreground">
-                              [{GROUP_TYPE_LABELS[item.group_type]}]
-                            </span>
-                          )}
-                          {item.exercise_name}
-                          <span className="text-muted-foreground">
-                            {" "}
-                            · {MUSCLE_GROUP_LABELS[item.muscle_group as MuscleGroup] ?? item.muscle_group}
-                          </span>
-                        </span>
-                        {isNewExercise && (
-                          <span className="shrink-0 rounded-full bg-primary/15 px-2 py-0.5 text-[10px] text-primary">
-                            novo exercício
+                  {w.items.map((item, i) => (
+                    <li
+                      key={i}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-secondary/50 px-2 py-1.5 text-xs"
+                    >
+                      <span>
+                        {item.group_type !== "single" && (
+                          <span className="mr-1 text-muted-foreground">
+                            [{GROUP_TYPE_LABELS[item.group_type]}]
                           </span>
                         )}
-                      </li>
-                    );
-                  })}
+                        {item.exercise_name}
+                        <span className="text-muted-foreground"> · {muscleLabel(item.muscle_group)}</span>
+                      </span>
+                      {renderBadge(normalizeExerciseName(item.exercise_name), item.exercise_name)}
+                    </li>
+                  ))}
                 </ul>
               </Card>
             );
@@ -195,6 +367,12 @@ export function CsvImportWorkout({
           {submitError && (
             <p className="text-sm text-destructive" role="alert">
               {submitError}
+            </p>
+          )}
+
+          {pendingDecisions > 0 && (
+            <p className="text-sm text-amber-600 dark:text-amber-400">
+              Falta decidir {pendingDecisions} exercício(s) parecido(s) acima antes de importar.
             </p>
           )}
 

@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ChevronRight, Settings, Target, Download } from "lucide-react";
+import { ChevronRight, Settings, Target, Download, Users, UserCheck, KeyRound } from "lucide-react";
 import { createClient } from "@/lib/supabase/server";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -18,6 +18,24 @@ const LINKS = [
     icon: Target,
     title: "Meta nutricional",
     subtitle: "Definir meta diária de calorias e proteína",
+  },
+  {
+    href: "/mais/alunos",
+    icon: Users,
+    title: "Alunos",
+    subtitle: "Criar contas, importar treinos em CSV e acompanhar alunos",
+  },
+  {
+    href: "/mais/treinador",
+    icon: UserCheck,
+    title: "Meu treinador",
+    subtitle: "Usar um código de convite ou desvincular",
+  },
+  {
+    href: "/mais/senha",
+    icon: KeyRound,
+    title: "Trocar senha",
+    subtitle: "Definir uma nova senha de acesso",
   },
   {
     href: "/mais/exportar",
